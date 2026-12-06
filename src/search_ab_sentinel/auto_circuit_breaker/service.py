@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 from search_ab_sentinel.core import AbStateDB, PolicyConfig
 from search_ab_sentinel.exp_layer_catalog.contracts import LayerConfig
 from search_ab_sentinel.srm_chi2_watchdog.contracts import SrmCheckReport
@@ -41,6 +43,7 @@ class AutoCircuitBreakerService:
         report: SrmCheckReport,
         layer: LayerConfig | None = None,
         control_variant_id: str | None = None,
+        sync_fallback: bool = False,
     ) -> tuple[LayerBreakerStatus, BreakerTransition | None]:
         ctrl = control_variant_id or (layer.control_variant_id if layer is not None else "")
         if not ctrl:
@@ -48,7 +51,24 @@ class AutoCircuitBreakerService:
             if existing is None:
                 raise ValueError(f"control_variant_id required to initialize layer={report.layer_id}")
             ctrl = existing.fallback_variant_id
-        return self._fsm.apply_srm_report(report, control_variant_id=ctrl)
+        return self._fsm.apply_srm_report(
+            report,
+            control_variant_id=ctrl,
+            sync_fallback=sync_fallback,
+        )
+
+    def sync_layer_fallback(
+        self,
+        layer_id: str,
+        control_variant_id: str,
+        now_ts: int | None = None,
+    ) -> LayerBreakerStatus:
+        """Explicitly re-base a breaker's pinned fallback onto the current control group."""
+        return self._fsm.sync_fallback_variant(
+            layer_id=layer_id,
+            control_variant_id=control_variant_id,
+            now_ts=now_ts,
+        )
 
     def manual_trip(
         self,
@@ -85,6 +105,14 @@ class AutoCircuitBreakerService:
 
     def get_breaker_snapshot(self, snapshot_ts: int | None = None) -> BreakerSnapshot:
         return self._fsm.load_snapshot(snapshot_ts=snapshot_ts)
+
+    def get_breaker_snapshot_coordinated(
+        self,
+        conn: Any,
+        snapshot_ts: int | None = None,
+    ) -> BreakerSnapshot:
+        """Breaker read bound to a caller-held shared WAL lock."""
+        return self._fsm.load_snapshot_coordinated(conn, snapshot_ts=snapshot_ts)
 
     def list_transitions(self, layer_id: str | None = None) -> list[BreakerTransition]:
         return self._fsm.list_transitions(layer_id=layer_id)

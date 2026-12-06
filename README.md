@@ -13,8 +13,16 @@
 3. **`crowd_rule_matcher`（M3）**：渠道、人群、类目过滤规则与半开流量放量窗 `[start, end)` 归属校验。
 4. **`exposure_attribution`（M4）**：搜索曝光与下单转化因果归因、未来转化事件穿越拦截与空正样本桶安全指标计算。
 5. **`srm_chi2_watchdog`（M5）**：Pearson 卡方 SRM 失配检测（纯标准库不完全伽马 p-value）、Welford 大偏移稳定方差与 LogSumExp 极端 log-odds 归一化。
-6. **`auto_circuit_breaker`（M6）**：SRM 超阈值自动触发实验层 `CLOSED -> TRIPPED -> HALF_OPEN -> CLOSED` 熔断状态机并将分流实时回切至对照组。
-7. **`search_exp_ledger`（M7）**：跨模块分桶决策、SRM 审计与熔断转换台账落盘、流量守恒对账与原子 JSON 导出。
+6. **`auto_circuit_breaker`（M6）**：SRM 超阈值自动触发实验层 `CLOSED -> TRIPPED -> HALF_OPEN -> CLOSED` 熔断状态机并将分流实时回切至对照组；内置 `fallback_policy` 裁定熔断期默认对照组变更后的实际回退组（在线则钉扎原组保持观察连续，下线则 re-base 到当前对照组），回退回执显式写明实际生效组。
+7. **`search_exp_ledger`（M7）**：跨模块分桶决策、SRM 审计与熔断转换台账落盘、流量守恒对账与原子 JSON 导出；`decision_id` 与层版本/熔断代际解耦，配合 `(request_id, layer_id)` 唯一索引实现同一搜索单重试不重复记账。
+
+### 分流一致性与回退裁定不变式
+
+- **同版配置读取**：`SentinelOrchestrator.open_coordinated_routing_view()` 在单条 SQLite WAL 锁内读取目录与熔断快照，返回不可变 `CoordinatedRoutingView`；同一次分流只读同一版目录和同一版熔断状态，杜绝跨代际撕裂读取。
+- **目录与路由共用最新配置**：分桶路由不缓存目录，每次分流均从联合视图取最新已提交版本；目录 digest 或熔断 digest 任一变化即清空路由缓存。
+- **回退组裁定（系统自行裁定）**：熔断期间调整默认对照组时，原回退组仍在线则沿用（`fallback_pinned_original_live_group`），已下线则回退到当前对照组（`fallback_rebased_to_current_control_group`）；回执字段 `effective_fallback_variant_id` / `fallback_reason` / `fallback_rebased` 写明此后分流实际回退到哪个组。
+- **并发改层**：陈旧 `expected_version` 提交在乐观锁事务内直接作废（HTTP 409 `stale_version_conflict`），最新提交不被覆盖。
+- **重试幂等**：同一 `request_id` 重试分流返回相同 `decision_id`，台账 `INSERT OR IGNORE` 折叠重复行，`ledger_rows_inserted=0`。
 
 ## 目录结构
 
@@ -35,8 +43,10 @@
 │   ├── search_exp_ledger/           # M7 守恒对账台账与原子导出
 │   ├── cli.py                       # 命令行入口
 │   └── api.py                       # ThreadingHTTPServer HTTP API 与纯 dispatch
-└── tests/                           # 7 个模块独立单测 + 端到端集成测试
+└── tests/                           # 7 个模块独立单测 + 端到端集成测试 + 回退裁定/联合快照/幂等专项测试
 ```
+
+专项测试：`tests/test_fallback_adjudication.py`（回退组裁定纯函数）、`tests/test_routing_consistency.py`（联合快照、并发乐观锁作废、重试幂等）、`tests/test_fallback_reconciliation.py`（钉扎/重基回退的守恒对账）。
 
 ## 快速运行
 

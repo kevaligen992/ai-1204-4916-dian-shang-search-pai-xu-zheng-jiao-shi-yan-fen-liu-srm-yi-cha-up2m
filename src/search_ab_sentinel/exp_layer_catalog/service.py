@@ -128,5 +128,13 @@ class ExpLayerCatalogService:
     def get_active_snapshot(self, snapshot_ts: int | None = None) -> CatalogSnapshot:
         return self._registry.load_active_snapshot(snapshot_ts=snapshot_ts)
 
+    def get_active_snapshot_coordinated(
+        self,
+        conn: Any,
+        snapshot_ts: int | None = None,
+    ) -> CatalogSnapshot:
+        """Catalog read bound to a caller-held shared WAL lock (coordinated routing view)."""
+        return self._registry.load_active_snapshot_coordinated(conn, snapshot_ts=snapshot_ts)
+
     def list_revisions(self, layer_id: str | None = None) -> list[LayerRevision]:
         return self._registry.list_revisions(layer_id=layer_id)

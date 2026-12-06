@@ -87,11 +87,20 @@ CREATE TABLE IF NOT EXISTS assignment_ledger (
     cache_hit INTEGER NOT NULL,
     catalog_digest TEXT NOT NULL,
     breaker_digest TEXT NOT NULL,
-    decided_ts INTEGER NOT NULL
+    decided_ts INTEGER NOT NULL,
+    effective_fallback_variant_id TEXT NOT NULL DEFAULT '',
+    fallback_reason TEXT NOT NULL DEFAULT '',
+    fallback_rebased INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE INDEX IF NOT EXISTS idx_assignment_ledger_layer
     ON assignment_ledger(layer_id, decided_ts);
+
+-- Idempotency guard: at most one ledger row per (search request, layer),
+-- independent of catalog version / breaker epoch, so retried assignments
+-- cannot be double counted even across configuration generations.
+CREATE UNIQUE INDEX IF NOT EXISTS idx_assignment_ledger_request_layer
+    ON assignment_ledger(request_id, layer_id);
 
 CREATE TABLE IF NOT EXISTS srm_audit_log (
     check_id TEXT PRIMARY KEY,
@@ -246,6 +255,24 @@ class AbStateDB:
     @contextlib.contextmanager
     def read_only(self) -> Iterator[sqlite3.Connection]:
         """Open a read connection synchronized with the WAL lock."""
+        with self._lock:
+            conn = self._open_connection()
+            try:
+                yield conn
+            finally:
+                if self._db_path != ":memory:":
+                    conn.close()
+
+    @contextlib.contextmanager
+    def coordinated_read(self) -> Iterator[sqlite3.Connection]:
+        """Hold the single WAL lock across multi-table reads.
+
+        A routing pass must observe one immutable version of both the layer
+        catalog and the breaker table. Reading them through this shared lock
+        guarantees no writer (``BEGIN IMMEDIATE`` contends on the same lock) can
+        commit between the two reads, so both snapshots belong to the same
+        point-in-time configuration generation.
+        """
         with self._lock:
             conn = self._open_connection()
             try:

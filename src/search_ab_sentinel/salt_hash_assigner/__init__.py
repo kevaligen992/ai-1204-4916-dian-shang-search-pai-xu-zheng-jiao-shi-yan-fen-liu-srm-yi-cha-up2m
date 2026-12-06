@@ -5,6 +5,7 @@ from .contracts import (
     LayerAssignmentDecision,
     OrthogonalityAuditResult,
     RoutingCacheStats,
+    make_decision_id,
 )
 from .service import SaltHashAssignerService
 
@@ -14,4 +15,5 @@ __all__ = [
     "OrthogonalityAuditResult",
     "RoutingCacheStats",
     "SaltHashAssignerService",
+    "make_decision_id",
 ]

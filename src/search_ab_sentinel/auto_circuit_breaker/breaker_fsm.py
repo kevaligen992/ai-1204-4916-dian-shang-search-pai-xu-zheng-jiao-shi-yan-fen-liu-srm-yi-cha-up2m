@@ -44,8 +44,16 @@ class CircuitBreakerFSM:
         layer_id: str,
         control_variant_id: str,
         now_ts: int | None = None,
+        sync_fallback: bool = False,
     ) -> LayerBreakerStatus:
-        """Create a CLOSED circuit breaker record for a layer if not yet tracked."""
+        """Create a CLOSED circuit breaker record for a layer if not yet tracked.
+
+        By default an existing breaker's pinned ``fallback_variant_id`` is
+        preserved even when the catalog's default control group moved, so an
+        in-flight stop-loss observation is not interrupted. Pass
+        ``sync_fallback=True`` to explicitly re-base the fallback onto the
+        current control group.
+        """
         ts = int(now_ts if now_ts is not None else time.time())
         with self._db.transaction() as conn:
             row = conn.execute(
@@ -53,7 +61,7 @@ class CircuitBreakerFSM:
                 (layer_id,),
             ).fetchone()
             if row is not None:
-                if str(row["fallback_variant_id"]) != control_variant_id:
+                if sync_fallback and str(row["fallback_variant_id"]) != control_variant_id:
                     conn.execute(
                         "UPDATE layer_circuit_states SET fallback_variant_id = ?, updated_ts = ? WHERE layer_id = ?",
                         (control_variant_id, ts, layer_id),
@@ -80,12 +88,33 @@ class CircuitBreakerFSM:
             ).fetchone()
             return _row_to_status(created)
 
+    def sync_fallback_variant(
+        self,
+        layer_id: str,
+        control_variant_id: str,
+        now_ts: int | None = None,
+    ) -> LayerBreakerStatus:
+        """Explicitly re-base a layer breaker's fallback group onto its current control."""
+        return self.ensure_layer_initialized(
+            layer_id=layer_id,
+            control_variant_id=control_variant_id,
+            now_ts=now_ts,
+            sync_fallback=True,
+        )
+
     def apply_srm_report(
         self,
         report: SrmCheckReport,
         control_variant_id: str,
+        sync_fallback: bool = False,
     ) -> tuple[LayerBreakerStatus, BreakerTransition | None]:
-        """Advance the circuit breaker state machine using an SRM check report."""
+        """Advance the circuit breaker state machine using an SRM check report.
+
+        ``control_variant_id`` is the catalog's current control group. The
+        persisted fallback group is preserved by default so stop-loss
+        observation stays continuous; pass ``sync_fallback=True`` (typically
+        after the old fallback group has been retired) to explicitly re-base it.
+        """
         ts = report.check_ts
         with self._db.transaction() as conn:
             row = conn.execute(
@@ -109,6 +138,12 @@ class CircuitBreakerFSM:
                 ).fetchone()
 
             current = _row_to_status(row)
+            # Keep the pinned fallback unless an explicit re-base is requested.
+            effective_fallback = (
+                control_variant_id
+                if sync_fallback
+                else current.fallback_variant_id or control_variant_id
+            )
             next_state = current.state
             next_epoch = current.breaker_epoch
             breaches = current.consecutive_breaches
@@ -173,7 +208,7 @@ class CircuitBreakerFSM:
                 (
                     next_state.value,
                     next_epoch,
-                    control_variant_id,
+                    effective_fallback,
                     breaches,
                     clean_probes,
                     report.chi2_stat,
@@ -304,9 +339,21 @@ class CircuitBreakerFSM:
         """Load all persisted circuit breaker states and compute a cache-busting digest."""
         ts = int(snapshot_ts if snapshot_ts is not None else time.time())
         with self._db.read_only() as conn:
-            rows = conn.execute(
-                "SELECT * FROM layer_circuit_states ORDER BY layer_id ASC"
-            ).fetchall()
+            return self._load_snapshot_conn(conn, ts)
+
+    def load_snapshot_coordinated(
+        self,
+        conn: Any,
+        snapshot_ts: int | None = None,
+    ) -> BreakerSnapshot:
+        """Breaker read bound to a caller-held shared WAL lock (coordinated routing view)."""
+        ts = int(snapshot_ts if snapshot_ts is not None else time.time())
+        return self._load_snapshot_conn(conn, ts)
+
+    def _load_snapshot_conn(self, conn: Any, ts: int) -> BreakerSnapshot:
+        rows = conn.execute(
+            "SELECT * FROM layer_circuit_states ORDER BY layer_id ASC"
+        ).fetchall()
         states = tuple(_row_to_status(row) for row in rows)
         digest_input = [
             {

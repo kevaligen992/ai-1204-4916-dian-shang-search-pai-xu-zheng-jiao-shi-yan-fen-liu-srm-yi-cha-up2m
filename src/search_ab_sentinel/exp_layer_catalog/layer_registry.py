@@ -372,9 +372,25 @@ class ExpLayerRegistry:
         """Return all ACTIVE layers and a composite catalog digest for cache invalidation."""
         ts = int(snapshot_ts if snapshot_ts is not None else time.time())
         with self._db.read_only() as conn:
-            rows = conn.execute(
-                "SELECT * FROM exp_layers WHERE status = 'ACTIVE' ORDER BY layer_id ASC"
-            ).fetchall()
+            return self._load_active_snapshot_conn(conn, ts)
+
+    def load_active_snapshot_coordinated(
+        self,
+        conn: Any,
+        snapshot_ts: int | None = None,
+    ) -> CatalogSnapshot:
+        """Load the catalog snapshot on a connection already holding the shared WAL lock.
+
+        Used by the coordinated routing view so catalog and breaker reads share
+        one immutable point-in-time generation of the configuration.
+        """
+        ts = int(snapshot_ts if snapshot_ts is not None else time.time())
+        return self._load_active_snapshot_conn(conn, ts)
+
+    def _load_active_snapshot_conn(self, conn: Any, ts: int) -> CatalogSnapshot:
+        rows = conn.execute(
+            "SELECT * FROM exp_layers WHERE status = 'ACTIVE' ORDER BY layer_id ASC"
+        ).fetchall()
         layers = tuple(_row_to_layer(row) for row in rows)
         digest_input = [
             {

@@ -2,8 +2,21 @@
 
 from __future__ import annotations
 
+import hashlib
 from dataclasses import dataclass
 from typing import Any
+
+
+def make_decision_id(request_id: str, layer_id: str) -> str:
+    """Stable decision identity for a (search request, layer) pair.
+
+    Deliberately independent of layer version and breaker epoch: a retried
+    search order must resolve to the same ``decision_id`` even when the catalog
+    or breaker state advanced between attempts, so the ledger's primary key can
+    de-duplicate retries instead of double counting them.
+    """
+    seed = f"{request_id}|{layer_id}".encode("utf-8")
+    return "dec_" + hashlib.sha256(seed).hexdigest()[:16]
 
 
 @dataclass(frozen=True)
@@ -27,6 +40,12 @@ class LayerAssignmentDecision:
     catalog_digest: str
     breaker_digest: str
     decided_ts: int
+    # Explicit fallback receipt: when a breaker forces fallback, these name the
+    # group traffic actually lands on and whether it was re-based off a retired
+    # fallback group while the breaker remained open.
+    effective_fallback_variant_id: str = ""
+    fallback_reason: str = ""
+    fallback_rebased: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -47,6 +66,9 @@ class LayerAssignmentDecision:
             "catalog_digest": self.catalog_digest,
             "breaker_digest": self.breaker_digest,
             "decided_ts": self.decided_ts,
+            "effective_fallback_variant_id": self.effective_fallback_variant_id,
+            "fallback_reason": self.fallback_reason,
+            "fallback_rebased": self.fallback_rebased,
         }
 
 

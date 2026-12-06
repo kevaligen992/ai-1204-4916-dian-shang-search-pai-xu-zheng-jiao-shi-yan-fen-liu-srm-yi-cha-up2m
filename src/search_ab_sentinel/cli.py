@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from search_ab_sentinel.auto_circuit_breaker import AutoCircuitBreakerService
+from search_ab_sentinel.auto_circuit_breaker.contracts import CoordinatedRoutingView
 from search_ab_sentinel.core import AbStateDB, PolicyConfig, load_policy_config
 from search_ab_sentinel.crowd_rule_matcher import CrowdRuleMatcherService
 from search_ab_sentinel.exp_layer_catalog import ExpLayerCatalogService
@@ -54,6 +55,51 @@ class SentinelOrchestrator:
             self.breaker.initialize_layers(layers, now_ts=now_ts)
             snapshot = self.catalog.get_active_snapshot(snapshot_ts=now_ts)
         return snapshot.to_dict()
+
+    def open_coordinated_routing_view(
+        self,
+        view_ts: int | None = None,
+    ) -> CoordinatedRoutingView:
+        """Read one immutable catalog + breaker generation under a single WAL lock.
+
+        Directory maintenance (M1) and bucket routing (M2) therefore share the
+        exact same latest configuration: a layer update or breaker transition
+        cannot commit between the two reads, eliminating torn cross-version
+        routing decisions.
+        """
+        import time as _time
+
+        ts = int(view_ts if view_ts is not None else _time.time())
+        with self.db.coordinated_read() as conn:
+            catalog_snapshot = self.catalog.get_active_snapshot_coordinated(conn, snapshot_ts=ts)
+            breaker_snapshot = self.breaker.get_breaker_snapshot_coordinated(conn, snapshot_ts=ts)
+        return CoordinatedRoutingView(
+            catalog_snapshot=catalog_snapshot,
+            breaker_snapshot=breaker_snapshot,
+            view_ts=ts,
+        )
+
+    def route_request(
+        self,
+        request: dict[str, Any],
+        view: CoordinatedRoutingView | None = None,
+    ):
+        """Assign a request against one coordinated view and persist decisions idempotently.
+
+        Returns a tuple of (envelope, inserted_row_count). Retrying the same
+        search order reuses its stable per-layer decision ids, so duplicate
+        ledger rows are suppressed via INSERT OR IGNORE and never double counted.
+        """
+        active_view = view or self.open_coordinated_routing_view(
+            view_ts=int(request.get("request_ts", 0)) or None,
+        )
+        envelope = self.assigner.assign_request(
+            request,
+            active_view.catalog_snapshot,
+            active_view.breaker_snapshot,
+        )
+        inserted = self.ledger.record_envelope(envelope)
+        return envelope, inserted
 
     def run_demo(self, export_path: str | Path | None = None) -> dict[str, Any]:
         """Run end-to-end orthogonal assignment, SRM trip, cache invalidation, fallback, and reconciliation."""
@@ -382,26 +428,37 @@ def main(argv: list[str] | None = None) -> int:
             result = orch.run_degraded()
         elif args.command == "assign":
             orch.bootstrap_sample_catalog()
-            cat_snap = orch.catalog.get_active_snapshot(snapshot_ts=args.request_ts)
-            brk_snap = orch.breaker.get_breaker_snapshot(snapshot_ts=args.request_ts)
-            env = orch.assigner.assign_request(
-                {
-                    "request_id": args.request_id,
-                    "user_id": args.user_id,
-                    "query": args.query,
-                    "category": args.category,
-                    "channel": args.channel,
-                    "segment": args.segment,
-                    "city_tier": args.city_tier,
-                    "request_ts": args.request_ts,
-                },
-                catalog_snapshot=cat_snap,
-                breaker_snapshot=brk_snap,
-            )
-            orch.ledger.record_envelope(env)
+            request = {
+                "request_id": args.request_id,
+                "user_id": args.user_id,
+                "query": args.query,
+                "category": args.category,
+                "channel": args.channel,
+                "segment": args.segment,
+                "city_tier": args.city_tier,
+                "request_ts": args.request_ts,
+            }
+            view = orch.open_coordinated_routing_view(view_ts=args.request_ts)
+            envelope, inserted = orch.route_request(request, view=view)
             result = {
                 "command": "assign",
-                "envelope": env.to_dict(),
+                "envelope": envelope.to_dict(),
+                "routing_view": {
+                    "catalog_digest": view.catalog_digest,
+                    "breaker_digest": view.breaker_digest,
+                    "view_ts": view.view_ts,
+                },
+                "fallback_receipts": [
+                    {
+                        "layer_id": dec.layer_id,
+                        "effective_fallback_variant_id": dec.effective_fallback_variant_id,
+                        "fallback_reason": dec.fallback_reason,
+                        "fallback_rebased": dec.fallback_rebased,
+                    }
+                    for dec in envelope.decisions
+                    if dec.forced_control_fallback
+                ],
+                "ledger_rows_inserted": inserted,
                 "cache_stats": orch.assigner.cache_stats().to_dict(),
             }
         elif args.command == "watchdog":

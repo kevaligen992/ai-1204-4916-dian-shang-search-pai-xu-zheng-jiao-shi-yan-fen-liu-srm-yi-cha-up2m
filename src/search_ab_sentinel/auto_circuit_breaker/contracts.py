@@ -4,7 +4,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:  # pragma: no cover - typing only, avoids a runtime module cycle
+    from search_ab_sentinel.exp_layer_catalog.contracts import CatalogSnapshot
 
 
 class BreakerState(str, Enum):
@@ -100,4 +103,36 @@ class BreakerSnapshot:
             "snapshot_ts": self.snapshot_ts,
             "tripped_layers": list(self.tripped_layers()),
             "states": [item.to_dict() for item in self.states],
+        }
+
+
+@dataclass(frozen=True)
+class CoordinatedRoutingView:
+    """One immutable generation of the shared config read by a single routing pass.
+
+    The catalog snapshot and breaker snapshot are fetched while holding the same
+    SQLite WAL lock, so no layer update or breaker transition can commit between
+    them. Bucket routing therefore consumes exactly one version of the directory
+    and one version of the breaker state — never a torn cross-generation pair.
+    """
+
+    catalog_snapshot: "CatalogSnapshot"
+    breaker_snapshot: BreakerSnapshot
+    view_ts: int
+
+    @property
+    def catalog_digest(self) -> str:
+        return self.catalog_snapshot.catalog_digest
+
+    @property
+    def breaker_digest(self) -> str:
+        return self.breaker_snapshot.breaker_digest
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "view_ts": self.view_ts,
+            "catalog_digest": self.catalog_digest,
+            "breaker_digest": self.breaker_digest,
+            "catalog_snapshot": self.catalog_snapshot.to_dict(),
+            "breaker_snapshot": self.breaker_snapshot.to_dict(),
         }

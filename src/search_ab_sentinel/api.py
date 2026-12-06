@@ -84,12 +84,33 @@ class SentinelApiApp:
 
             if verb == "POST" and clean_path == "/api/v1/assign":
                 req_ts = int(body.get("request_ts", 1764900100))
-                cat_snap = self.orchestrator.catalog.get_active_snapshot(snapshot_ts=req_ts)
-                brk_snap = self.orchestrator.breaker.get_breaker_snapshot(snapshot_ts=req_ts)
-                envelope = self.orchestrator.assigner.assign_request(body, cat_snap, brk_snap)
-                self.orchestrator.ledger.record_envelope(envelope)
+                # One WAL-locked read of the same catalog + breaker generation.
+                view = self.orchestrator.open_coordinated_routing_view(view_ts=req_ts)
+                envelope = self.orchestrator.assigner.assign_request(
+                    body,
+                    view.catalog_snapshot,
+                    view.breaker_snapshot,
+                )
+                inserted = self.orchestrator.ledger.record_envelope(envelope)
+                fallback_receipts = [
+                    {
+                        "layer_id": dec.layer_id,
+                        "effective_fallback_variant_id": dec.effective_fallback_variant_id,
+                        "fallback_reason": dec.fallback_reason,
+                        "fallback_rebased": dec.fallback_rebased,
+                    }
+                    for dec in envelope.decisions
+                    if dec.forced_control_fallback
+                ]
                 return 200, {
                     "envelope": envelope.to_dict(),
+                    "routing_view": {
+                        "catalog_digest": view.catalog_digest,
+                        "breaker_digest": view.breaker_digest,
+                        "view_ts": view.view_ts,
+                    },
+                    "fallback_receipts": fallback_receipts,
+                    "ledger_rows_inserted": inserted,
                     "cache_stats": self.orchestrator.assigner.cache_stats().to_dict(),
                 }
 

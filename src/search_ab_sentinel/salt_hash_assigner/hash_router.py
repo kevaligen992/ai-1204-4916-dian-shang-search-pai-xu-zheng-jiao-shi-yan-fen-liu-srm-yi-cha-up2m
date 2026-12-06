@@ -10,6 +10,7 @@ from search_ab_sentinel.auto_circuit_breaker.contracts import (
     BreakerState,
     LayerBreakerStatus,
 )
+from search_ab_sentinel.auto_circuit_breaker.fallback_policy import adjudicate_fallback
 from search_ab_sentinel.core import PolicyConfig
 from search_ab_sentinel.crowd_rule_matcher.contracts import SearchRequestContext
 from search_ab_sentinel.crowd_rule_matcher.service import CrowdRuleMatcherService
@@ -24,6 +25,7 @@ from .contracts import (
     LayerAssignmentDecision,
     OrthogonalityAuditResult,
     RoutingCacheStats,
+    make_decision_id,
 )
 
 
@@ -60,11 +62,6 @@ def _find_variant(layer: LayerConfig, variant_id: str) -> VariantAllocation:
     return layer.variants[0]
 
 
-def _make_decision_id(request_id: str, layer_id: str, layer_version: int, breaker_epoch: int) -> str:
-    seed = f"{request_id}|{layer_id}|v{layer_version}|e{breaker_epoch}".encode("utf-8")
-    return "dec_" + hashlib.sha256(seed).hexdigest()[:16]
-
-
 class SaltHashRouter:
     """Multi-layer orthogonal router whose cache auto-invalidates on config or breaker digest drift."""
 
@@ -76,9 +73,10 @@ class SaltHashRouter:
         self._policy = policy or PolicyConfig()
         self._crowd = crowd_matcher or CrowdRuleMatcherService()
         self._active_fingerprint: str = ""
-        self._cache: OrderedDict[tuple[str, str, str, str, str, int, str], tuple[str, str, int, bool, bool, str]] = (
-            OrderedDict()
-        )
+        self._cache: OrderedDict[
+            tuple[str, str, str, str, str, int, str],
+            tuple[str, str, int, bool, bool, str, str, str, bool],
+        ] = OrderedDict()
         self._hits = 0
         self._misses = 0
         self._invalidations = 0
@@ -134,13 +132,28 @@ class SaltHashRouter:
             f"{request.category}|{window_tag}|{crowd_res.matched}",
         )
 
+        # Adjudicate which group fallback traffic actually lands on under the
+        # *current* catalog + breaker pair (single shared configuration version).
+        adjudication = adjudicate_fallback(layer, breaker_status)
+        decision_id = make_decision_id(request.request_id, layer.layer_id)
+
         cached = self._cache.get(cache_key)
         if cached is not None:
             self._cache.move_to_end(cache_key)
             self._hits += 1
-            variant_id, rank_profile, bucket_slot, forced_ctrl, crowd_ok, reason = cached
+            (
+                variant_id,
+                rank_profile,
+                bucket_slot,
+                forced_ctrl,
+                crowd_ok,
+                reason,
+                eff_fallback,
+                fb_reason,
+                fb_rebased,
+            ) = cached
             return LayerAssignmentDecision(
-                decision_id=_make_decision_id(request.request_id, layer.layer_id, layer.version, breaker_epoch),
+                decision_id=decision_id,
                 request_id=request.request_id,
                 user_id=request.user_id,
                 layer_id=layer.layer_id,
@@ -157,6 +170,9 @@ class SaltHashRouter:
                 catalog_digest=catalog_digest,
                 breaker_digest=breaker_digest,
                 decided_ts=request.request_ts,
+                effective_fallback_variant_id=eff_fallback,
+                fallback_reason=fb_reason,
+                fallback_rebased=fb_rebased,
             )
 
         self._misses += 1
@@ -168,8 +184,18 @@ class SaltHashRouter:
             total_buckets=self._policy.hash_buckets_total,
         )
 
+        effective_fallback = ""
+        fallback_reason = ""
+        fallback_rebased = False
+        if adjudication is not None:
+            effective_fallback = adjudication.effective_fallback_variant_id
+            fallback_reason = adjudication.reason
+            fallback_rebased = adjudication.fallback_rebased
+
         if breaker_status is not None and breaker_status.state == BreakerState.TRIPPED:
-            fallback_variant = _find_variant(layer, breaker_status.fallback_variant_id)
+            # The adjudication guarantees effective_fallback exists in the live
+            # variant set, so traffic can never be sent to a retired group.
+            fallback_variant = _find_variant(layer, effective_fallback)
             chosen_id = fallback_variant.variant_id
             chosen_profile = fallback_variant.rank_profile
             forced_ctrl = True
@@ -188,7 +214,7 @@ class SaltHashRouter:
                 total_buckets=self._policy.hash_buckets_total,
             )
             if probe_slot >= probe_limit:
-                fallback_variant = _find_variant(layer, breaker_status.fallback_variant_id)
+                fallback_variant = _find_variant(layer, effective_fallback)
                 chosen_id = fallback_variant.variant_id
                 chosen_profile = fallback_variant.rank_profile
                 forced_ctrl = True
@@ -205,6 +231,10 @@ class SaltHashRouter:
             chosen_profile = picked.rank_profile
             forced_ctrl = False
             reason = "salted_hash_assigned"
+            # No fallback is in force; do not carry a stale fallback group in the receipt.
+            effective_fallback = ""
+            fallback_reason = ""
+            fallback_rebased = False
 
         self._cache[cache_key] = (
             chosen_id,
@@ -213,13 +243,16 @@ class SaltHashRouter:
             forced_ctrl,
             crowd_res.matched,
             reason,
+            effective_fallback,
+            fallback_reason,
+            fallback_rebased,
         )
         if len(self._cache) > self._policy.routing_cache_max_entries:
             self._cache.popitem(last=False)
             self._evictions += 1
 
         return LayerAssignmentDecision(
-            decision_id=_make_decision_id(request.request_id, layer.layer_id, layer.version, breaker_epoch),
+            decision_id=decision_id,
             request_id=request.request_id,
             user_id=request.user_id,
             layer_id=layer.layer_id,
@@ -236,6 +269,9 @@ class SaltHashRouter:
             catalog_digest=catalog_digest,
             breaker_digest=breaker_digest,
             decided_ts=request.request_ts,
+            effective_fallback_variant_id=effective_fallback,
+            fallback_reason=fallback_reason,
+            fallback_rebased=fallback_rebased,
         )
 
     def assign_request(

@@ -63,7 +63,15 @@ class SearchExpLedgerStore:
         self._policy = policy or PolicyConfig()
 
     def record_decisions(self, decisions: list[LayerAssignmentDecision]) -> int:
-        """Persist assignment decisions idempotently in a single SQLite WAL transaction."""
+        """Persist assignment decisions idempotently in a single SQLite WAL transaction.
+
+        Idempotency has two layers: (1) the stable ``decision_id`` primary key
+        (hashed from request_id + layer_id only), and (2) the
+        ``(request_id, layer_id)`` unique index. A retried search order therefore
+        collapses onto the original rows even if the catalog version or breaker
+        epoch advanced between attempts, and ``INSERT OR IGNORE`` reports zero
+        newly inserted rows instead of double counting the traffic.
+        """
         if not decisions:
             return 0
         inserted = 0
@@ -75,8 +83,9 @@ class SearchExpLedgerStore:
                         decision_id, request_id, user_id, layer_id, experiment_id,
                         variant_id, bucket_slot, layer_version, breaker_epoch,
                         forced_control_fallback, crowd_matched, cache_hit,
-                        catalog_digest, breaker_digest, decided_ts
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        catalog_digest, breaker_digest, decided_ts,
+                        effective_fallback_variant_id, fallback_reason, fallback_rebased
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         dec.decision_id,
@@ -94,6 +103,9 @@ class SearchExpLedgerStore:
                         dec.catalog_digest,
                         dec.breaker_digest,
                         dec.decided_ts,
+                        dec.effective_fallback_variant_id,
+                        dec.fallback_reason,
+                        1 if dec.fallback_rebased else 0,
                     ),
                 )
                 inserted += cur.rowcount
@@ -172,7 +184,11 @@ class SearchExpLedgerStore:
 
         for lid in all_layer_ids:
             lrows = rows_by_layer.get(lid, [])
+            layer_cfg = next((layer for layer in layers if layer.layer_id == lid), None)
             ctrl_vid = control_by_layer.get(lid, "")
+            live_variant_ids = (
+                {item.variant_id for item in layer_cfg.variants} if layer_cfg is not None else set()
+            )
             total_dec = len(lrows)
             matched_cnt = 0
             unmatched_cnt = 0
@@ -188,9 +204,27 @@ class SearchExpLedgerStore:
                     matched_cnt += 1
                 else:
                     unmatched_cnt += 1
+                row_keys = row.keys()
+                eff_fallback = (
+                    str(row["effective_fallback_variant_id"])
+                    if "effective_fallback_variant_id" in row_keys
+                    else ""
+                )
                 if int(row["forced_control_fallback"]) == 1:
                     fallback_cnt += 1
-                    if ctrl_vid and vid != ctrl_vid:
+                    # Forced fallback must land on the receipt's effective fallback group,
+                    # which may be a still-live pinned group rather than the current control.
+                    if eff_fallback and vid != eff_fallback:
+                        anomalies.append(
+                            f"fallback_routed_variant_mismatch:decision={row['decision_id']},"
+                            f"variant={vid},effective_fallback={eff_fallback}"
+                        )
+                    elif live_variant_ids and vid not in live_variant_ids:
+                        anomalies.append(
+                            f"fallback_routed_to_offline_group:decision={row['decision_id']},variant={vid}"
+                        )
+                    elif not eff_fallback and ctrl_vid and vid != ctrl_vid:
+                        # Legacy rows without an explicit fallback receipt keep the strict rule.
                         anomalies.append(
                             f"fallback_routed_to_non_control:decision={row['decision_id']},variant={vid}"
                         )
@@ -202,8 +236,6 @@ class SearchExpLedgerStore:
                 anomalies.append(f"variant_sum_mismatch:{sum_variants}!={total_dec}")
             if matched_cnt + unmatched_cnt != total_dec:
                 anomalies.append(f"crowd_partition_mismatch:{matched_cnt}+{unmatched_cnt}!={total_dec}")
-            if ctrl_vid and fallback_cnt > variant_counts.get(ctrl_vid, 0):
-                anomalies.append(f"fallback_exceeds_control_count:{fallback_cnt}>{variant_counts.get(ctrl_vid, 0)}")
 
             layer_ok = len(anomalies) == 0
             if not layer_ok:
